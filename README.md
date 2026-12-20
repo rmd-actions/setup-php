@@ -44,7 +44,7 @@ Setup PHP with required extensions, php.ini configuration, code-coverage support
   - [Nightly Build Setup](#nightly-build-setup)
   - [Debug Build Setup](#debug-build-setup)
   - [Thread Safe Setup](#thread-safe-setup)
-  - [Force Update Setup](#force-update-setup)
+  - [ASAN Build Setup](#asan-build-setup)
   - [Verbose Setup](#verbose-setup)
   - [Multi-Arch Setup](#multi-arch-setup)
   - [Self Hosted Setup](#self-hosted-setup)
@@ -108,7 +108,7 @@ Both `GitHub-hosted` and `self-hosted` runners are supported by `setup-php` on t
 
 - Refer to the [self-hosted setup](#self-hosted-setup) to use the action on self-hosted runners.
 - Operating systems based on the above Ubuntu and Debian versions are also supported on a best effort basis.
-- If the requested PHP version is pre-installed, `setup-php` switches to it, otherwise it installs the PHP version.
+- By default, `setup-php` installs or updates the requested PHP version to the latest available patch release.
 
 ## :tada: PHP Support
 
@@ -437,7 +437,7 @@ Disable coverage for these reasons:
 - Accepts `highest` or `latest` to set up the latest stable PHP version.
 - Accepts `nightly` to set up a nightly build of the next PHP release (`8.7`).
 - Accepts `master` to set up a nightly build from the master branch of PHP (`8.7`).
-- Accepts `pre-installed` to set up the highest pre-installed PHP version. You can combine this with `update: true` to update the pre-installed PHP version.
+- Accepts `pre-installed` to update the runner’s installed PHP series to its latest available patch release.
 - Accepts the format `d.x`, where `d` is the major version. For example `5.x`, `7.x` and `8.x`.
 - See [PHP support](#tada-php-support) for the supported PHP versions.
 - If not specified, it looks for the following in order:
@@ -531,12 +531,17 @@ On GitHub Actions you can assign the `setup-php` step an `id`, you can use the s
 - By default, it is set to `nts`.
 - See [thread safe setup](#thread-safe-setup) for more info.
 
+#### `asan` (optional)
+
+- Specify to set up PHP with AddressSanitizer (ASAN) for memory error detection.
+- Accepts `true` or `false`.
+- Only available for PHP 8.0 and above on Linux runners.
+- See [ASAN build setup](#asan-build-setup) for more info.
+
 #### `update` (optional)
 
-- Specify to update PHP on the runner to the latest patch version.
-- Accepts `true` and `false`.
-- By default, it is set to `false`.
-- See [force update setup](#force-update-setup) for more info.
+- Updates the requested PHP series to its latest available patch release on Linux, macOS, and Windows, including when `php-version` is set to `pre-installed`.
+- The default update is set to `true`.
 
 #### `verbose` (optional)
 
@@ -652,22 +657,53 @@ jobs:
         phpts: ts # specify ts or nts
 ```
 
-### Force Update Setup
+### ASAN Build Setup
 
-> Update to the latest patch of PHP versions.
+> Set up PHP with AddressSanitizer (ASAN) for memory error detection.
 
-- Pre-installed PHP versions are not updated to their latest patch release by default.
-- If `ppa:ondrej/php` is missing on the Ubuntu GitHub environment, the PHP version is updated to the latest patch release.
-- You can specify the `update` environment variable to `true` for updating to the latest release.
+- ASAN builds include both `AddressSanitizer` and `UndefinedBehaviorSanitizer (UBSan)`.
+- Only available for PHP 8.0 and above on Linux based runners.
+- Useful for detecting memory errors such as buffer overflows, use-after-free, and memory leaks.
 
 ```yaml
-- name: Setup PHP with latest versions
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    name: Setup PHP with ASAN
+    steps:
+    - name: Setup PHP
+      uses: shivammathur/setup-php@v2
+      with:
+        php-version: '8.5'
+      env:
+        asan: true
+```
+
+You can combine ASAN with other options:
+
+```yaml
+- name: Setup PHP with ASAN and thread safety
   uses: shivammathur/setup-php@v2
   with:
     php-version: '8.5'
   env:
-    update: true # specify true or false
+    asan: true
+    phpts: ts
 ```
+
+With `asan: true`, subsequent steps in the same job inherit `ASAN_OPTIONS=detect_leaks=0`, `UBSAN_OPTIONS=halt_on_error=1`, `ZEND_DONT_UNLOAD_MODULES=1`, and `USE_ZEND_ALLOC=0` by default.
+
+Set a variable in the setup step's `env` to override its default for the rest of the job. To enable leak checks for a single test step, set `ASAN_OPTIONS` on that step.
+
+```yaml
+- name: Run PHPUnit with leak detection
+  run: vendor/bin/phpunit
+  env:
+    ASAN_OPTIONS: detect_leaks=1
+```
+
+> [!NOTE]
+> - ASAN builds have a performance overhead due to the instrumentation, so they are recommended for testing and debugging only.
 
 ### Verbose Setup
 
@@ -1080,7 +1116,7 @@ Many users and organizations support setup-php via [GitHub Sponsors](https://git
 - [Node.js dependencies](https://github.com/shivammathur/setup-php/network/dependencies "Node.js dependencies")
 - [aaronparker/VcRedist](https://github.com/aaronparker/VcRedist "VcRedist PowerShell package")
 - [mlocati/powershell-phpmanager](https://github.com/mlocati/powershell-phpmanager "Package to handle PHP on windows")
-- [ppa:ondrej/php](https://launchpad.net/~ondrej/+archive/ubuntu/php "Packaging active PHP packages")
+- [Sury PHP packages](https://packages.sury.org/php/) and the [setup-php mirror](https://ppa.setup-php.com/sury/)
 - [shivammathur/cache-extensions](https://github.com/shivammathur/cache-extensions "GitHub action to help with caching PHP extensions")
 - [shivammathur/composer-cache](https://github.com/shivammathur/composer-cache "Cache composer releases")
 - [shivammathur/homebrew-extensions](https://github.com/shivammathur/homebrew-extensions "Tap for PHP extensions on MacOS")
