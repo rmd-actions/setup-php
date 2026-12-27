@@ -4,6 +4,11 @@ $composer_bin = "$composer_home\vendor\bin"
 $composer_json = "$composer_home\composer.json"
 $composer_lock = "$composer_home\composer.lock"
 $skip_composer_github_auth = $false
+$pie_path = $null
+$pie_url = $null
+$pie_version = $null
+$prefetched_tools = [Collections.Generic.Dictionary[string,byte[]]]::new([StringComparer]::Ordinal)
+$tool_user_agent = "setup-php ($env:RUNNER_OS; $env:RUNNER_ARCH; +https://setup-php.com)"
 
 # Function to configure composer.
 Function Edit-ComposerConfig() {
@@ -124,9 +129,16 @@ Function Set-ComposerAuth() {
 # Function to set composer environment variables.
 Function Set-ComposerEnv() {
   if ($env:COMPOSER_PROCESS_TIMEOUT) {
-    (Get-Content $src\configs\composer.env -Raw) -replace '(?m)^COMPOSER_PROCESS_TIMEOUT=.*$', "COMPOSER_PROCESS_TIMEOUT=$env:COMPOSER_PROCESS_TIMEOUT" | Set-Content $src\configs\composer.env
+    $composer_env = New-TemporaryFile
+    try {
+      (Get-Content $src\configs\composer.env) -replace '^COMPOSER_PROCESS_TIMEOUT=.*$', "COMPOSER_PROCESS_TIMEOUT=$env:COMPOSER_PROCESS_TIMEOUT" | Set-Content $composer_env
+      Add-EnvPATH $composer_env
+    } finally {
+      Remove-Item $composer_env
+    }
+  } else {
+    Add-EnvPATH $src\configs\composer.env
   }
-  Add-EnvPATH $src\configs\composer.env
   if($env:COMPOSER_ALLOW_PLUGINS) {
     $env:COMPOSER_ALLOW_PLUGINS -split '\s*,\s*' | Where-Object { $_ } | ForEach-Object {
       & composer global config --no-plugins "allow-plugins.$_" true > $null 2>&1
@@ -193,7 +205,10 @@ Function Add-ToolsHelper() {
     [ValidateNotNull()]
     $tool
   )
-  $extensions = @();
+  $extensions = @()
+  if ($context.Config.toolExtensions.$tool) {
+    Enable-LocalExtension -Extension $context.Config.toolExtensions.$tool
+  }
   if($tool -eq "box") {
     $extensions += @('iconv', 'mbstring', 'phar', 'sodium')
   } elseif($tool -eq "codeception") {
@@ -257,6 +272,17 @@ Function Get-LastRelease($url) {
   } while ($releases.Contains('class="next_page"'))
 }
 
+# Store successful downloads by exact URL. A failed prefetch falls through
+# to the normal download and release fallback in Add-Tool.
+Function Receive-ToolDownload($url, $download) {
+  try {
+    $bytes = $download.GetAwaiter().GetResult()
+    if ($bytes.Length) { $prefetched_tools[$url] = $bytes }
+  } catch {
+    Write-Verbose 'Tool prefetch failed, retrying during installation'
+  }
+}
+
 # Function to add tools.
 Function Add-Tool() {
   Param (
@@ -271,7 +297,8 @@ Function Add-Tool() {
     [Parameter(Position = 3, Mandatory = $false)]
     $skip_composer_github_auth,
     [Parameter(Position = 4, Mandatory = $false)]
-    $checksum
+    $checksum,
+    [ref] $InstalledVersion
   )
   $checksum_regex = '^sha(256|512):[0-9a-fA-F]+$'
   if("$ver_param" -match $checksum_regex) {
@@ -289,7 +316,8 @@ Function Add-Tool() {
   $is_exe = ((($urls[0] | Split-Path -Extension).ToLowerInvariant()) -eq '.exe')
   if ($is_exe) { $tool_path = "$tool_path.exe" }
   $tool_ext = if ($is_exe) { '.exe' } else { '' }
-  $url_stream = [System.IO.MemoryStream]::New([System.Text.Encoding]::UTF8.GetBytes($urls[0]))
+  # Include all fallback URLs and skip older entries keyed only by the first URL.
+  $url_stream = [System.IO.MemoryStream]::New([System.Text.Encoding]::UTF8.GetBytes('v2:' + ($urls -join ',')))
   $cache_key = (Get-FileHash -InputStream $url_stream -Algorithm SHA256).Hash.Substring(0, 16)
   $cache_path = "$env:TEMP\$tool-$cache_key$tool_ext"
   $use_cache = -not (Test-MutableToolUrl $urls[0])
@@ -306,7 +334,13 @@ Function Add-Tool() {
     if (Test-Path $tool_path) { Copy-Item $tool_path -Destination $backup_path -Force }
     foreach ($url in $urls){
       try {
-        $status_code = (Invoke-WebRequest -Passthru -Uri $url -OutFile $tool_path).StatusCode
+        if ($prefetched_tools.ContainsKey($url)) {
+          [IO.File]::WriteAllBytes($tool_path, $prefetched_tools[$url])
+          [void]$prefetched_tools.Remove($url)
+          $status_code = 200
+        } else {
+          $status_code = (Invoke-WebRequest -Passthru -Uri $url -UserAgent $tool_user_agent -OutFile $tool_path).StatusCode
+        }
       } catch {
         $status_code = 0
         if($url -match '^https://github\.com/[^/]+/[^/]+/releases/latest/download/[^/?#]+$') {
@@ -314,7 +348,7 @@ Function Add-Tool() {
             $release_url = Get-LastRelease $url
             if ($release_url) {
               $url = $release_url
-              $status_code = (Invoke-WebRequest -Passthru -Uri $url -OutFile $tool_path).StatusCode
+              $status_code = (Invoke-WebRequest -Passthru -Uri $url -UserAgent $tool_user_agent -OutFile $tool_path).StatusCode
             }
           } catch {
             $status_code = 0
@@ -347,17 +381,26 @@ Function Add-Tool() {
     return
   }
 
-  $escaped_tool = [regex]::Escape($tool)
-  if (((Get-ChildItem -Path $bin_dir/* | Where-Object Name -Match "^$escaped_tool(\.exe|\.phar)?$").Count -gt 0)) {
+  if ($status_code -eq 200 -and (Test-Path -LiteralPath $tool_path -PathType Leaf)) {
     $bat_content = @()
     $bat_content += "@ECHO off"
     $bat_content += "setlocal DISABLEDELAYEDEXPANSION"
-    $bat_content += "SET BIN_TARGET=%~dp0/" + $tool
-    $bat_content += "php %BIN_TARGET% %*"
+    $bat_content += 'php "%~dp0' + $tool + '" %*'
     Set-Content -Path $bin_dir\$tool.bat -Value $bat_content
     Add-ToolsHelper $tool
-    Add-ToProfile $current_profile $tool "New-Alias $tool $bin_dir\$tool.bat" >$null 2>&1
-    $tool_version = Get-ToolVersion $tool $ver_param
+    $launcher = "$bin_dir\$tool.bat".Replace("'", "''")
+    Add-ToProfile $current_profile $tool "New-Alias $tool '$launcher'" >$null 2>&1
+    if ($InstalledVersion) {
+      $InstalledVersion.Value = Get-ToolVersion "$bin_dir\$tool.bat" $ver_param
+      return
+    }
+    if ($tool -eq 'pie') {
+      $script:pie_path = $tool_path
+      $script:pie_version = Get-ToolVersion "$bin_dir\$tool.bat" $ver_param
+      $tool_version = $pie_version
+    } else {
+      $tool_version = Get-ToolVersion $tool $ver_param
+    }
     Add-Log $tick $tool "Added $tool $tool_version"
   } else {
     if($tool -eq "composer") {
@@ -365,6 +408,54 @@ Function Add-Tool() {
     }
     Add-Log $cross $tool "Could not add $tool"
   }
+}
+
+# PIE 1.5 added --suppress-download-url-method for prebuilt binaries.
+Function Test-PieBinaries($release) {
+  return ($release -as [version]) -ge [version]'1.5.0'
+}
+
+# Reuse a compatible PIE or overlap its download with the tool PHAR.
+Function Start-PieDownload {
+  if ((Test-Path "$bin_dir\pie" -PathType Leaf) -and (Test-Path "$bin_dir\pie.bat" -PathType Leaf)) {
+    Add-ToolsHelper pie >$null 2>&1
+    if (Test-PieBinaries (Get-ToolVersion "$bin_dir\pie.bat" '-V')) {
+      $script:pie_path = "$bin_dir\pie"
+      return
+    }
+  }
+  $script:pie_client = [Net.Http.HttpClient]::new()
+  $pie_client.DefaultRequestHeaders.UserAgent.ParseAdd($tool_user_agent)
+  $script:pie_download = $pie_client.GetByteArrayAsync($pie_url)
+}
+
+# Install implicit PIE only after the requesting PHAR has been verified.
+Function Add-ImplicitPie {
+  if ($pie_client) {
+    try {
+      Receive-ToolDownload $pie_url $pie_download
+    } finally {
+      $pie_client.Dispose()
+    }
+  }
+  Add-Tool $pie_url pie '-V'
+}
+
+# The tool decides which releases use PIE and configures the installed PHAR.
+Function Add-ToolWithPie {
+  Param([string[]] $url, [string] $name, [string] $ver_param, [string] $release, [string] $checksum)
+  if ($pie_url -and -not $pie_path -and -not $pie_download -and (& "Test-${name}Pie" $release)) {
+    Start-PieDownload
+  }
+  $tool_version = $null
+  Add-Tool $url $name $ver_param -Checksum $checksum -InstalledVersion ([ref]$tool_version)
+  if ($null -eq $tool_version) { return }
+  $use_pie = & "Test-${name}Pie" $tool_version
+  if ($use_pie -and $pie_url -and -not $pie_path) {
+    Add-ImplicitPie >$null 2>&1
+  }
+  if ($pie_version -and -not (Test-PieBinaries $pie_version)) { $use_pie = $false }
+  & "Add-$name" $tool_version $use_pie
 }
 
 Function Add-ComposerToolHelper() {
@@ -397,33 +488,23 @@ Function Add-ComposerToolHelper() {
       composer global config --no-plugins allow-plugins."$prefix$tool" true >$null 2>&1
     }
     composer global require $prefix$release $composer_args >$null 2>&1
-    if($LASTEXITCODE -ne 0) {
-      return
-    }
     return composer global show $prefix$tool 2>&1 | findstr '^versions'
   } else {
     $release_stream = [System.IO.MemoryStream]::New([System.Text.Encoding]::ASCII.GetBytes($release))
     $scoped_dir_suffix = (Get-FileHash -InputStream $release_stream -Algorithm sha256).Hash
     $scoped_dir = "$composer_bin\_tools\$tool-$scoped_dir_suffix"
     $unix_scoped_dir = $scoped_dir.replace('\', '/')
-    if(-not(Test-Path $scoped_dir\vendor\autoload.php)) {
+    if(-not(Test-Path $scoped_dir)) {
       New-Item -ItemType Directory -Force -Path $scoped_dir > $null 2>&1
       Set-Content -Path $scoped_dir\composer.json -Value "{}"
       if((composer show $prefix$tool $tool_version -d $unix_scoped_dir -a 2>&1 | findstr '^type *: *composer-plugin') -and ($composer_args -ne '')) {
         composer config -d $unix_scoped_dir --no-plugins allow-plugins."$prefix$tool" true >$null 2>&1
       }
       composer require $prefix$release -d $unix_scoped_dir $composer_args >$null 2>&1
-      if($LASTEXITCODE -ne 0) {
-        return
-      }
-    }
-    $log = composer show $prefix$tool -d $unix_scoped_dir 2>&1 | findstr '^versions'
-    if(-not $log) {
-      return
     }
     [System.Environment]::SetEnvironmentVariable(($tool.replace('-', '_') + '_bin'), "$scoped_dir\vendor\bin")
     Add-Path $scoped_dir\vendor\bin
-    return $log
+    return composer show $prefix$tool -d $unix_scoped_dir 2>&1 | findstr '^versions'
   }
 }
 
@@ -449,13 +530,7 @@ Function Add-ComposerTool() {
     [ValidateNotNull()]
     [ValidateLength(1, [int]::MaxValue)]
     [string]
-    $scope,
-    [Parameter(Position = 4, Mandatory = $false)]
-    [string]
-    $fallback_url,
-    [Parameter(Position = 5, Mandatory = $false)]
-    [string]
-    $fallback_version_parameter
+    $scope
   )
   $composer_args = ""
   if($composer_version.split('.')[0] -ne "1") {
@@ -466,18 +541,15 @@ Function Add-ComposerTool() {
       Return
     }
   }
-  Enable-PhpExtension -Extension curl, mbstring, openssl -Path $php_dir
+  Enable-LocalExtension -Extension $context.Config.defaultExtensions
   $log = Add-ComposerToolHelper $tool $release $prefix $scope $composer_args
   if(Test-Path $composer_bin\composer) {
     Copy-Item -Path "$bin_dir\composer" -Destination "$composer_bin\composer" -Force
   }
+  Add-ToolsHelper $tool
   if($log) {
     $tool_version = Get-ToolVersion "Write-Output" "$log"
-    Add-ToolsHelper $tool
     Add-Log $tick $tool "Added $tool $tool_version"
-  } elseif($fallback_url) {
-    Add-Log "!" $tool "Could not setup $tool using Composer. Falling back to PHAR."
-    Add-Tool $fallback_url $tool $fallback_version_parameter
   } else {
     Add-Log $cross $tool "Could not setup $tool"
   }

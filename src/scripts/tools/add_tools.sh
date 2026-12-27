@@ -4,6 +4,11 @@ export composer_bin="$composer_home/vendor/bin"
 export composer_json="$composer_home/composer.json"
 export composer_lock="$composer_home/composer.lock"
 skip_composer_github_auth=false
+pie_path=
+pie_url=
+pie_version=
+pie_file=
+pie_pid=
 
 # Function to extract tool version.
 get_tool_version() {
@@ -20,7 +25,7 @@ get_tool_version() {
     fi
     echo "$composer_version" | sudo tee /tmp/composer_version
   elif [ -n "$param" ]; then
-    $tool "$param" 2>/dev/null | sed -Ee "s/[Cc]omposer(.)?$version_regex//g" | grep -Eo "$version_regex" | head -n 1
+    "$tool" "$param" 2>/dev/null | sed -Ee "s/[Cc]omposer(.)?$version_regex//g" | grep -Eo "$version_regex" | head -n 1
   fi
 }
 
@@ -28,7 +33,7 @@ get_tool_version() {
 configure_composer() {
   tool_path=$1
   sudo ln -sf "$tool_path" "$tool_path.phar"
-  php -r "try {\$p=new Phar('$tool_path.phar', 0);exit(0);} catch(Exception \$e) {exit(1);}"
+  sudo "$(command -v php)" -r 'try {$p=new Phar($argv[1], 0);exit(0);} catch(Exception $e) {exit(1);}' -- "$tool_path.phar"
   if [ $? -eq 1 ]; then
     add_log "${cross:?}" "composer" "Could not download composer"
     exit 1
@@ -123,12 +128,12 @@ set_composer_auth_helper() {
 
 # Function to set composer environment variables.
 set_composer_env() {
-  composer_env="${src:?}"/configs/composer.env
+  local composer_env="${src:?}"/configs/composer.env
   if [ -n "$COMPOSER_PROCESS_TIMEOUT" ]; then
-    sed_arg="s/COMPOSER_PROCESS_TIMEOUT.*/COMPOSER_PROCESS_TIMEOUT=$COMPOSER_PROCESS_TIMEOUT/"
-    sed -i "$sed_arg" "$composer_env" 2>/dev/null || sed -i '' "$sed_arg" "$composer_env"
+    add_env_path <(sed "s/^COMPOSER_PROCESS_TIMEOUT=.*/COMPOSER_PROCESS_TIMEOUT=$COMPOSER_PROCESS_TIMEOUT/" "$composer_env")
+  else
+    add_env_path "$composer_env"
   fi
-  add_env_path "$composer_env"
   if [ -n "$COMPOSER_ALLOW_PLUGINS" ]; then
     echo "$COMPOSER_ALLOW_PLUGINS" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | while IFS= read -r plugin; do
       composer global config --no-plugins "allow-plugins.$plugin" true >/dev/null 2>&1
@@ -181,6 +186,8 @@ add_tools_helper() {
     extensions+=(ctype hash json fileinfo iconv mbstring simplexml xml)
     sudo ln -s "$tool_path" "$tool_path_dir"/phpdocumentor 2>/dev/null || true
     sudo ln -s "$tool_path" "$tool_path_dir"/phpdoc 2>/dev/null || true
+  elif [ "$tool" = "pie" ]; then
+    extensions+=(openssl)
   elif [ "$tool" = "phpunit" ]; then
     extensions+=(dom json libxml mbstring xml xmlwriter)
   elif [ "$tool" = "phpunit-bridge" ]; then
@@ -224,6 +231,14 @@ get_last_release() {
   done
 }
 
+# Download a tool with the setup-php user agent.
+download_tool() {
+  local curl_opts=("${curl_opts[@]}" -A "setup-php ($RUNNER_OS; $RUNNER_ARCH; +https://setup-php.com)")
+  # Tools are single files, so let servers gzip them in transit when curl can decode it.
+  curl -V | grep -qw libz && curl_opts+=(--compressed)
+  get -v -e "$@"
+}
+
 # Function to setup a remote tool.
 add_tool() {
   url=$1
@@ -243,32 +258,39 @@ add_tool() {
   if ! [ -d "$tool_path_dir" ]; then
     sudo mkdir -p "$tool_path_dir"
   fi
-  if ! [ -d "$tool_cache_path_dir" ]; then
+  if ! [ -d "${tool_cache_path_dir:?}" ]; then
     sudo mkdir -p "$tool_cache_path_dir"
   fi
   add_path "$tool_path_dir" verify
   add_path "$tool_cache_path_dir"
   IFS="," read -r -a url <<<"$url"
-  cache_key=$(get_sha256 "${url[0]}" | head -c 16)
+  # Include all fallback URLs and skip older entries keyed only by the first URL.
+  cache_key=$(get_sha256 "v2:$1" | head -c 16)
   cache_path="$tool_cache_path_dir/${tool}-${cache_key}"
   use_cache=true
   is_mutable_tool_url "${url[0]}" && use_cache=false
+  if [ "${4:-}" = --prefetched ] && [ -s "${5:-}" ]; then
+    cache_path=$5
+    use_cache=true
+  fi
   status_code="200"
   if [ "$use_cache" = "true" ] && [ -f "$cache_path" ]; then
     if [ -n "$checksum" ] && ! verify_checksum "$cache_path" "$checksum"; then
       sudo rm -f "$cache_path"
       status_code="checksum_mismatch"
+    elif [ "${4:-}" = --prefetched ]; then
+      sudo install -m 755 "$cache_path" "$tool_path" || status_code="000"
     else
       sudo cp -a "$cache_path" "$tool_path"
     fi
   else
     [ -f "$tool_path" ] && sudo cp -a "$tool_path" "$tool_path.bak"
-    status_code=$(get -v -e "$tool_path" "${url[@]}")
+    status_code=$(download_tool "$tool_path" "${url[@]}")
     if [ "$status_code" != "200" ] && [[ "${url[0]}" =~ ^https://github\.com/[^/]+/[^/]+/releases/latest/download/[^/?#]+$ ]]; then
       local release_url
       if release_url=$(get_last_release "${url[0]}"); then
         url[0]="$release_url"
-        status_code=$(get -v -e "$tool_path" "${url[0]}")
+        status_code=$(download_tool "$tool_path" "${url[0]}")
       fi
     fi
     if [ "$status_code" = "200" ]; then
@@ -290,8 +312,18 @@ add_tool() {
   fi
   if [ "$status_code" = "200" ]; then
     add_tools_helper "$tool"
-    tool_version=$(get_tool_version "$tool" "$ver_param")
     sudo ln -sfn "$tool_path" "$tool_cache_path_dir/$tool" 2>/dev/null || true
+    if [ "${4:-}" = --no-log ]; then
+      tool_version=$(get_tool_version "$tool_path" "$ver_param")
+      return 0
+    fi
+    if [ "$tool" = pie ]; then
+      pie_path=$tool_path
+      pie_version=$(get_tool_version "$pie_path" "$ver_param")
+      tool_version=$pie_version
+    else
+      tool_version=$(get_tool_version "$tool" "$ver_param")
+    fi
     add_log "${tick:?}" "$tool" "Added $tool $tool_version"
   else
     if [ "$tool" = "composer" ]; then
@@ -305,6 +337,65 @@ add_tool() {
       add_log "$cross" "$tool" "Could not setup $tool"
     fi
   fi
+}
+
+# Compare dotted numeric versions without starting another process.
+tool_version_ge() {
+  local current=$1 minimum=$2
+  while (( 10#${current%%.*} == 10#${minimum%%.*} )); do
+    [[ "$current" == *.* ]] || return 0
+    current=${current#*.}
+    minimum=${minimum#*.}
+  done
+  (( 10#${current%%.*} > 10#${minimum%%.*} ))
+}
+
+# PIE 1.5 added --suppress-download-url-method for prebuilt binaries.
+supports_pie_binaries() {
+  [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && tool_version_ge "$1" 1.5.0
+}
+
+# Reuse a compatible PIE or overlap its download with the tool PHAR.
+prefetch_pie() {
+  if [ -x "$tool_path_dir/pie" ]; then
+    add_tools_helper pie >/dev/null 2>&1
+    if supports_pie_binaries "$(get_tool_version "$tool_path_dir/pie" -V)"; then
+      pie_path="$tool_path_dir/pie"
+      return
+    fi
+  fi
+  if pie_file=$(mktemp); then
+    download_tool "$pie_file" "$pie_url" >/dev/null &
+    pie_pid=$!
+    trap 'wait "$pie_pid" 2>/dev/null || true; rm -f "$pie_file"' EXIT
+  fi
+}
+
+# Install implicit PIE only after the requesting PHAR has been verified.
+add_implicit_pie() {
+  local tool_version fail_fast=false
+  if [ -n "$pie_pid" ] && ! wait "$pie_pid"; then
+    rm -f "$pie_file"
+  fi
+  add_tool "$pie_url" pie '-V' --prefetched "$pie_file"
+}
+
+# The tool decides which releases use PIE and configures the installed PHAR.
+add_tool_with_pie() {
+  local name=$2 tool_version use_pie=false
+  if [ -n "$pie_url" ] && [ -z "$pie_path" ] && [ -z "$pie_pid" ] && "needs_${name}_pie" "$4"; then
+    prefetch_pie
+  fi
+  add_tool "$1" "$name" "$3" --no-log "${5:-}" || return 1
+  if "needs_${name}_pie" "$tool_version"; then
+    if [ -n "$pie_url" ] && [ -z "$pie_path" ]; then
+      add_implicit_pie >/dev/null 2>&1
+    fi
+    if [ -z "$pie_version" ] || supports_pie_binaries "$pie_version"; then
+      use_pie=true
+    fi
+  fi
+  "add_$name" "$tool_version" "$use_pie"
 }
 
 # Function to setup a tool using composer in a different scope.
@@ -321,20 +412,19 @@ add_composer_tool_helper() {
     if composer global show "$prefix$tool" "$tool_version" -a 2>&1 | grep -qE '^type *: *composer-plugin' && [ -n "$composer_args" ]; then
       composer global config --no-plugins allow-plugins."$prefix$tool" true >/dev/null 2>&1
     fi
-    composer global require "$prefix$release" "$composer_args" >/dev/null 2>&1 || return 1
+    composer global require "$prefix$release" "$composer_args" >/dev/null 2>&1
     composer global show "$prefix$tool" 2>&1 | grep -E ^versions | sudo tee /tmp/composer.log >/dev/null 2>&1
   else
     scoped_dir="$composer_bin/_tools/$tool-$(echo -n "$release" | shasum -a 256 | cut -d ' ' -f 1)"
-    if ! [ -f "$scoped_dir/vendor/autoload.php" ]; then
+    if ! [ -d "$scoped_dir" ]; then
       mkdir -p "$scoped_dir"
       echo '{}' | tee "$scoped_dir/composer.json" >/dev/null
       if composer show "$prefix$tool" "$tool_version" -d "$scoped_dir" -a 2>&1 | grep -qE '^type *: *composer-plugin' && [ -n "$composer_args" ]; then
         composer config -d "$scoped_dir" --no-plugins allow-plugins."$prefix$tool" true >/dev/null 2>&1
       fi
-      composer require "$prefix$release" -d "$scoped_dir" "$composer_args" >/dev/null 2>&1 || return 1
+      composer require "$prefix$release" -d "$scoped_dir" "$composer_args" >/dev/null 2>&1
+      composer show "$prefix$tool" -d "$scoped_dir" 2>&1 | grep -E ^versions | sudo tee /tmp/composer.log >/dev/null 2>&1
     fi
-    composer show "$prefix$tool" -d "$scoped_dir" 2>&1 | grep -E ^versions | sudo tee /tmp/composer.log >/dev/null 2>&1
-    [ -s /tmp/composer.log ] || return 1
     add_path "$scoped_dir"/vendor/bin
   fi
 }
@@ -345,7 +435,6 @@ add_composer_tool() {
   release=$2
   prefix=$3
   scope=$4
-  local fallback_url=${5:-} fallback_version_parameter=${6:-}
   composer_args=
   composer_major_version=$(cut -d'.' -f 1 /tmp/composer_version)
   if [ "$composer_major_version" != "1" ]; then
@@ -356,17 +445,11 @@ add_composer_tool() {
       return
     fi
   fi
-  sudo rm -f /tmp/composer.log
-  if add_composer_tool_helper "$tool" "$release" "$prefix" "$scope" "$composer_args" && [ -s /tmp/composer.log ]; then
-    tool_version=$(get_tool_version cat /tmp/composer.log)
-    add_tools_helper "$tool"
-    add_log "$tick" "$tool" "Added $tool $tool_version"
-  elif [ -n "$fallback_url" ]; then
-    add_log "!" "$tool" "Could not setup $tool using Composer. Falling back to PHAR."
-    add_tool "$fallback_url" "$tool" "$fallback_version_parameter"
-  else
-    add_log "$cross" "$tool" "Could not setup $tool"
-  fi
+  add_composer_tool_helper "$tool" "$release" "$prefix" "$scope" "$composer_args"
+  tool_version=$(get_tool_version cat /tmp/composer.log)
+  ([ -s /tmp/composer.log ] && add_log "$tick" "$tool" "Added $tool $tool_version"
+  ) || add_log "$cross" "$tool" "Could not setup $tool"
+  add_tools_helper "$tool"
   if [ -e "$composer_bin/composer" ]; then
     sudo cp -a "$tool_path_dir/composer" "$composer_bin"
   fi

@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as extensions from '../src/extensions.js';
+import * as utils from '../src/utils.js';
 
 describe('Extension tests', () => {
   it.each`
@@ -7,8 +8,8 @@ describe('Extension tests', () => {
     ${'none'}                                    | ${'7.4'} | ${'Disable-AllShared'}
     ${':intl'}                                   | ${'7.4'} | ${'Disable-Extension intl'}
     ${'ast-beta'}                                | ${'7.4'} | ${'Add-Extension ast beta'}
-    ${'ast-stable'}                              | ${'7.4'} | ${'Add-Extension ast stable'}
     ${'blackfire'}                               | ${'7.3'} | ${'Add-Blackfire blackfire'}
+    ${'blackfire'}                               | ${'8.6'} | ${'Add-Blackfire blackfire'}
     ${'blackfire-1.31.0'}                        | ${'7.3'} | ${'Add-Blackfire blackfire-1.31.0'}
     ${'grpc-1.2.3'}                              | ${'7.4'} | ${'Add-Extension grpc stable 1.2.3'}
     ${'inotify-1.2.3alpha2'}                     | ${'7.4'} | ${'Add-Extension inotify alpha 1.2.3'}
@@ -23,6 +24,10 @@ describe('Extension tests', () => {
     ${'pdo_ibm'}                                 | ${'7.4'} | ${'Add-Ibm pdo_ibm'}
     ${'pecl_http'}                               | ${'7.4'} | ${'Add-Http'}
     ${'http'}                                    | ${'8.5'} | ${'Add-Http'}
+    ${'http'}                                    | ${'8.6'} | ${'Add-Http http'}
+    ${'pecl_http'}                               | ${'8.6'} | ${'Add-Http pecl_http'}
+    ${'pecl_http-4.3.1'}                         | ${'8.6'} | ${'Add-Extension pecl_http stable 4.3.1'}
+    ${'http'}                                    | ${'8.7'} | ${'Add-Extension http'}
     ${'pdo_sqlsrv'}                              | ${'7.4'} | ${'Add-Sqlsrv pdo_sqlsrv'}
     ${'phalcon3'}                                | ${'7.2'} | ${'Add-Phalcon phalcon3'}
     ${'phalcon4'}                                | ${'7.4'} | ${'Add-Phalcon phalcon4'}
@@ -42,12 +47,36 @@ describe('Extension tests', () => {
     }
   );
 
+  it('omits the stable argument from the generated Windows command', async () => {
+    const script = await extensions.addExtensionWindows(
+      'mbstring-stable',
+      '8.4'
+    );
+    expect(script.trim()).toBe('Add-Extension mbstring');
+  });
+
+  it('batches adjacent Windows extensions while preserving pins and deferring removals', async () => {
+    const script = await extensions.addExtensionWindows(
+      'gd, intl, :gd, xdebug-3.4.0, pdo_mysql, zip, ast-beta, mbstring',
+      '8.4'
+    );
+    expect(script.trim().split('\n')).toEqual([
+      'Add-ExtensionBatch gd,intl',
+      'Add-Extension xdebug stable 3.4.0',
+      'Add-ExtensionBatch pdo_mysql,zip',
+      'Add-Extension ast beta',
+      'Add-Extension mbstring',
+      'Disable-Extension gd'
+    ]);
+  });
+
   it.each`
     extension                                    | version  | output
     ${'none'}                                    | ${'7.4'} | ${'disable_all_shared'}
     ${':intl'}                                   | ${'7.4'} | ${'disable_extension intl'}
     ${'ast-beta'}                                | ${'7.4'} | ${'add_unstable_extension ast beta extension'}
     ${'blackfire'}                               | ${'7.3'} | ${'add_blackfire blackfire'}
+    ${'blackfire'}                               | ${'8.6'} | ${'add_blackfire blackfire'}
     ${'blackfire-1.31.0'}                        | ${'7.3'} | ${'add_blackfire blackfire-1.31.0'}
     ${'couchbase'}                               | ${'7.4'} | ${'add_couchbase'}
     ${'gearman'}                                 | ${'5.6'} | ${'add_gearman'}
@@ -72,6 +101,7 @@ describe('Extension tests', () => {
     ${'phalcon3'}                                | ${'7.3'} | ${'add_phalcon phalcon3'}
     ${'relay'}                                   | ${'7.4'} | ${'add_relay relay'}
     ${'relay-v1.2.3'}                            | ${'7.4'} | ${'add_relay relay-v1.2.3'}
+    ${'relay-nightly'}                           | ${'8.6'} | ${'add_relay relay-nightly'}
     ${'sqlite'}                                  | ${'7.4'} | ${'add_extension sqlite3'}
     ${'sqlsrv-1.2.3-beta1'}                      | ${'7.4'} | ${'add_pecl_extension sqlsrv 1.2.3beta1 extension'}
     ${'Xdebug'}                                  | ${'7.4'} | ${'add_extension xdebug'}
@@ -81,9 +111,9 @@ describe('Extension tests', () => {
   `(
     'checking addExtensionOnLinux for extension $extension on version $version',
     async ({extension, version, output}) => {
-      expect(
-        await extensions.addExtension(extension, version, 'linux')
-      ).toContain(output);
+      const script = await extensions.addExtension(extension, version, 'linux');
+      expect(utils.optimizeScript(script, 'linux')).toBe(script);
+      expect(script).toContain(output);
     }
   );
 
@@ -93,6 +123,7 @@ describe('Extension tests', () => {
     ${':intl'}                                   | ${'7.2'} | ${'disable_extension intl'}
     ${'ast-beta'}                                | ${'7.2'} | ${'add_unstable_extension ast beta extension'}
     ${'blackfire'}                               | ${'7.3'} | ${'add_blackfire blackfire'}
+    ${'blackfire'}                               | ${'8.6'} | ${'add_blackfire blackfire'}
     ${'blackfire-1.31.0'}                        | ${'7.3'} | ${'add_blackfire blackfire-1.31.0'}
     ${'couchbase'}                               | ${'5.6'} | ${'add_couchbase'}
     ${'does_not_exist'}                          | ${'7.2'} | ${'add_extension does_not_exist'}
@@ -105,17 +136,21 @@ describe('Extension tests', () => {
     ${'oci8'}                                    | ${'7.3'} | ${'add_oci oci8'}
     ${'pcov'}                                    | ${'5.6'} | ${'add_log "$cross" "pcov" "pcov is not supported on PHP 5.6"'}
     ${'pdo_oci'}                                 | ${'7.3'} | ${'add_oci pdo_oci'}
-    ${'pecl_http'}                               | ${'7.3'} | ${'add_http'}
+    ${'http, pecl_http, raphf'}                  | ${'7.3'} | ${'prepare_brew_extensions pecl_http raphf\n'}
     ${'relay-1.2.3'}                             | ${'7.4'} | ${'add_relay relay-1.2.3'}
+    ${'relay-nightly'}                           | ${'8.6'} | ${'add_relay relay-nightly'}
     ${'sqlite'}                                  | ${'7.2'} | ${'add_extension sqlite3'}
     ${'xdebug2'}                                 | ${'7.4'} | ${'add_brew_extension xdebug2 zend_extension 2.9.8'}
     ${'zephir_parser-v1.2.3'}                    | ${'7.2'} | ${'add_zephir_parser zephir_parser-v1.2.3'}
   `(
     'checking addExtensionOnDarwin for extension $extension on version $version',
     async ({extension, version, output}) => {
-      expect(
-        await extensions.addExtension(extension, version, 'darwin')
-      ).toContain(output);
+      const script = await extensions.addExtension(
+        extension,
+        version,
+        'darwin'
+      );
+      expect(utils.optimizeScript(script, 'darwin')).toContain(output);
     }
   );
 
